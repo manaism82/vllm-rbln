@@ -104,6 +104,38 @@ def update_block_size(
             vllm_config.cache_config.block_size = kvcache_block_size
 
 
+def update_hybrid_prefix_caching(
+    vllm_config: VllmConfig, linear_state_snapshot_slots: int
+) -> None:
+    """Keep prefix caching on a hybrid (linear-attention) model only for an
+    artifact with linear-state snapshot rows, and publish their count.
+
+    The graph keeps one state row per sequence, so vLLM's per-block Mamba
+    states ('align' mode, which it picked for prefix caching) never apply; a
+    hybrid prefix resumes from a snapshot row instead (LinearStateSnapshotPool).
+    """
+    rbln_config: OptimumRBLNConfig = vllm_config.additional_config
+    rbln_config.linear_state_snapshot_slots = 0
+    model_config = vllm_config.model_config
+    if not model_config.is_hybrid:
+        return
+    cache_config = vllm_config.cache_config
+    if cache_config.enable_prefix_caching:
+        if linear_state_snapshot_slots > 0:
+            rbln_config.linear_state_snapshot_slots = linear_state_snapshot_slots
+        else:
+            logger.warning(
+                "Prefix caching is disabled: this hybrid (linear-attention) "
+                "model has no linear-state snapshot rows. Serve an artifact "
+                "compiled with rbln_config linear_state_snapshot_slots > 0 to "
+                "use it."
+            )
+            cache_config.enable_prefix_caching = False
+    cache_config.mamba_cache_mode = "none"
+    if not cache_config.user_specified_mamba_block_size:
+        cache_config.mamba_block_size = model_config.max_model_len
+
+
 def is_chunked_prefill_arch(hf_config) -> bool:
     """Whether ``max_num_batched_tokens`` is the prefill chunk size for this model.
 

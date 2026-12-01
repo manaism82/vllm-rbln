@@ -25,6 +25,7 @@ from .common import (
     apply_user_prefill_chunk_size,
     store_image_prefill_chunk_size,
     update_block_size,
+    update_hybrid_prefix_caching,
     update_max_num_batched_tokens,
 )
 from .params import RBLNParams
@@ -107,6 +108,9 @@ def sync_from_vllm(vllm_config: VllmConfig) -> None:
 
     # Persist the image-prefill buckets (gemma3/gemma4) into additional_config.
     store_image_prefill_chunk_size(vllm_config, params.image_prefill_chunk_size)
+    # A hybrid model compiled here serves without prefix caching; only a
+    # compiled artifact can show the snapshot rows it needs.
+    update_hybrid_prefix_caching(vllm_config, linear_state_snapshot_slots=0)
     update_block_size(
         vllm_config,
         vllm_config.cache_config.block_size,

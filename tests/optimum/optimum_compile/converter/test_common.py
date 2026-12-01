@@ -13,15 +13,18 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from vllm_rbln.config import build_optimum_rbln_config
+from vllm_rbln.utils.optimum.converter import common
 from vllm_rbln.utils.optimum.converter.common import (
     apply_user_prefill_chunk_size,
     get_user_max_num_batched_tokens,
     is_chunked_prefill_arch,
     store_image_prefill_chunk_size,
+    update_hybrid_prefix_caching,
     update_max_num_batched_tokens,
 )
 from vllm_rbln.utils.optimum.converter.params import RBLNParams
@@ -185,3 +188,75 @@ class TestStoreImagePrefillChunkSize:
         cfg = _vllm_config(arch=DECODER_ARCH, additional_config={})
         store_image_prefill_chunk_size(cfg, None)
         assert cfg.additional_config.image_prefill_chunk_size is None
+
+
+class TestUpdateHybridPrefixCaching:
+    MAX_MODEL_LEN = 65536
+
+    def _vllm_config(self, *, is_hybrid=True, enable_prefix_caching=True):
+        """A model's config after vLLM's MambaModelConfig: with prefix caching
+        it switched a hybrid model to the per-block 'align' mamba cache mode."""
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                is_hybrid=is_hybrid, max_model_len=self.MAX_MODEL_LEN
+            ),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=enable_prefix_caching,
+                user_specified_mamba_block_size=False,
+                mamba_block_size=128 if enable_prefix_caching else self.MAX_MODEL_LEN,
+                mamba_cache_mode="align" if enable_prefix_caching else "none",
+            ),
+            additional_config=build_optimum_rbln_config(None),
+        )
+
+    def test_snapshot_slots_keep_prefix_caching(self):
+        vllm_config = self._vllm_config()
+
+        with patch.object(common, "logger") as logger:
+            update_hybrid_prefix_caching(vllm_config, linear_state_snapshot_slots=8)
+
+        cache_config = vllm_config.cache_config
+        assert cache_config.enable_prefix_caching
+        assert cache_config.mamba_cache_mode == "none"
+        assert cache_config.mamba_block_size == self.MAX_MODEL_LEN
+        assert vllm_config.additional_config.linear_state_snapshot_slots == 8
+        logger.warning.assert_not_called()
+
+    def test_no_snapshot_slots_disables_prefix_caching_with_a_warning(self):
+        vllm_config = self._vllm_config()
+
+        with patch.object(common, "logger") as logger:
+            update_hybrid_prefix_caching(vllm_config, linear_state_snapshot_slots=0)
+
+        cache_config = vllm_config.cache_config
+        assert not cache_config.enable_prefix_caching
+        assert cache_config.mamba_cache_mode == "none"
+        assert cache_config.mamba_block_size == self.MAX_MODEL_LEN
+        assert vllm_config.additional_config.linear_state_snapshot_slots == 0
+        logger.warning.assert_called_once()
+
+    def test_prefix_caching_off_publishes_no_slots(self):
+        vllm_config = self._vllm_config(enable_prefix_caching=False)
+
+        update_hybrid_prefix_caching(vllm_config, linear_state_snapshot_slots=8)
+
+        assert not vllm_config.cache_config.enable_prefix_caching
+        assert vllm_config.additional_config.linear_state_snapshot_slots == 0
+
+    def test_a_user_specified_mamba_block_size_is_kept(self):
+        vllm_config = self._vllm_config()
+        vllm_config.cache_config.user_specified_mamba_block_size = True
+
+        update_hybrid_prefix_caching(vllm_config, linear_state_snapshot_slots=8)
+
+        assert vllm_config.cache_config.mamba_block_size == 128
+
+    def test_a_non_hybrid_model_is_left_alone(self):
+        vllm_config = self._vllm_config(is_hybrid=False)
+        vllm_config.additional_config.linear_state_snapshot_slots = 8
+
+        update_hybrid_prefix_caching(vllm_config, linear_state_snapshot_slots=8)
+
+        assert vllm_config.cache_config.enable_prefix_caching
+        assert vllm_config.cache_config.mamba_cache_mode == "align"
+        assert vllm_config.additional_config.linear_state_snapshot_slots == 0

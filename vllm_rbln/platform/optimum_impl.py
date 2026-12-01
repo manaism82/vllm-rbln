@@ -161,13 +161,10 @@ def disable_unsupported_prefix_caching(vllm_config: "VllmConfig") -> None:
         _disable_prefix_caching(vllm_config, "pooling models")
     elif _uses_sliding_window(hf_config):
         _disable_prefix_caching(vllm_config, "sliding window models")
-    elif model_config.is_hybrid:
-        _disable_prefix_caching(vllm_config, "hybrid models")
-        # vLLM already set these for prefix caching before this hook ran.
-        # Reset them to the values it uses when prefix caching is off.
-        cache_config = vllm_config.cache_config
-        if not cache_config.user_specified_mamba_block_size:
-            cache_config.mamba_block_size = model_config.max_model_len
-        cache_config.mamba_cache_mode = "none"
     elif (getattr(hf_config, "quantization_config", None) or {}).get("kv_cache_scheme"):
         _disable_prefix_caching(vllm_config, "quantized KV cache models")
+    elif model_config.is_hybrid:
+        # Decided by the converter's update_hybrid_prefix_caching once the
+        # compiled artifact is known: only one with linear-state snapshot rows
+        # keeps prefix caching.
+        return

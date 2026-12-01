@@ -18,6 +18,7 @@ import torch
 from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.metadata import SamplingMetadata
 
+import vllm_rbln.compilation.compiler as compiler
 from vllm_rbln.v1.sample import rbln_sampler as module
 from vllm_rbln.v1.sample.rbln_sampler import RBLNSampler
 
@@ -110,3 +111,47 @@ def test_all_greedy_batch_takes_the_argmax_op(sampler, op_args):
     # An all-greedy batch skips the top-k/top-p op entirely.
     assert op_args == []
     assert sampled.tolist() == [6, 1]
+
+
+@pytest.fixture
+def compile_options(monkeypatch) -> list[dict]:
+    """Record the options each sampler op reaches torch.compile with."""
+    monkeypatch.setattr(module, "USE_DEVICE_TENSOR", False)
+    # Keep compile() from rewriting the process-wide dynamo config.
+    monkeypatch.setattr(compiler, "_DYNAMO_CONFIGURED", True)
+    recorded: list[dict] = []
+
+    def fake_torch_compile(target, *, backend, dynamic, fullgraph, options):
+        recorded.append(options)
+        return target
+
+    monkeypatch.setattr(torch, "compile", fake_torch_compile)
+    return recorded
+
+
+def test_sampler_ops_compile_on_the_given_device(monkeypatch, compile_options):
+    context = Mock()
+    monkeypatch.setattr(module, "create_compile_context", lambda **kwargs: context)
+
+    RBLNSampler(device_id=8)
+
+    # Both the top-k/top-p op and the greedy op.
+    assert len(compile_options) == 2
+    for options in compile_options:
+        assert options["device"] == 8
+        assert options["compile_context"] is context
+        assert options["global_device_id"] == 8
+
+
+def test_sampler_ops_keep_rebels_default_device_without_one(compile_options):
+    # How the vllm model path builds it: its RBLN_VISIBLE_DEVICES is narrowed
+    # to its own NPUs, and it passes no device.
+    context = Mock()
+
+    RBLNSampler(compile_context=context)
+
+    assert len(compile_options) == 2
+    for options in compile_options:
+        assert "device" not in options
+        assert options["compile_context"] is context
+        assert options["global_device_id"] == 0

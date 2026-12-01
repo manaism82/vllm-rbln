@@ -15,6 +15,7 @@
 import contextlib
 import tempfile
 from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -784,3 +785,38 @@ def test_init_rejects_nan_counting(monkeypatch):
 
     with pytest.raises(NotImplementedError, match="VLLM_COMPUTE_NANS_IN_LOGITS"):
         RBLNOptimumModelRunner(get_vllm_config(), DEVICE)
+
+
+@pytest.mark.parametrize(
+    ("optimum_overrides", "sampler_device"),
+    [
+        pytest.param(
+            {"device": list(range(8, 16)), "visual": {"device": [12, 13]}},
+            8,
+            id="device-list",
+        ),
+        pytest.param({"device": 5}, 5, id="device-int"),
+        pytest.param({}, 0, id="device-absent"),
+        pytest.param(
+            {"language_model": {"device": [4, 5]}, "device": [0, 1]},
+            4,
+            id="language-model-device",
+        ),
+        pytest.param(
+            {"text_model": {"device": 6}, "device": [0, 1]},
+            6,
+            id="text-model-device",
+        ),
+    ],
+)
+def test_rbln_sampler_runs_on_the_first_language_model_device(
+    monkeypatch, optimum_overrides, sampler_device
+):
+    sampler_cls = Mock()
+    monkeypatch.setattr(runner_module, "RBLNSampler", sampler_cls)
+    vllm_config = get_vllm_config()
+    vllm_config.additional_config.optimum_overrides = optimum_overrides
+
+    RBLNOptimumModelRunner(vllm_config, DEVICE)
+
+    assert sampler_cls.call_args.kwargs["device_id"] == sampler_device

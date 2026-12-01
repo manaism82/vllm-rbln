@@ -94,7 +94,12 @@ def rbln_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
 def compile_sampler(
     op: Callable[..., torch.Tensor],
     compile_context: rebel.CompileContext | None,
+    device_id: int | None = None,
 ) -> Callable[..., torch.Tensor]:
+    # `device_id` indexes the NPUs visible to this process; None keeps rebel's
+    # default, device 0. rebel places the runtime by the torch.compile `device`
+    # option only (it ignores `global_device_id`), so a worker that sees the
+    # whole host must name its own NPU here.
     compile_context = (
         compile_context
         or create_compile_context(
@@ -109,10 +114,11 @@ def compile_sampler(
         fullgraph=True,
         compile_context=compile_context,
         num_devices=1 if USE_DEVICE_TENSOR else None,
+        device=device_id if not USE_DEVICE_TENSOR else None,
         model_trace_method="export" if USE_DEVICE_TENSOR else "",
         mode="strict" if envs.VLLM_RBLN_COMPILE_STRICT_MODE else "",
         use_global_ctx=True if not USE_DEVICE_TENSOR else None,
-        global_device_id=0 if not USE_DEVICE_TENSOR else None,
+        global_device_id=(device_id or 0) if not USE_DEVICE_TENSOR else None,
         # FIXME: Currently, sampler ops do not support caching.
         # Reusing seed buffer is not supported when the compiled sampler is loaded.
         use_cache=False,
@@ -124,6 +130,7 @@ class RBLNTopKTopPSampler(nn.Module):
         self,
         logprobs_mode: LogprobsMode = "raw_logprobs",
         compile_context: rebel.CompileContext | None = None,
+        device_id: int | None = None,
     ):
         # TODO(rbln): Merge more ops to rbln context.
         #       Currently, we only have softmax in rbln context.
@@ -135,7 +142,7 @@ class RBLNTopKTopPSampler(nn.Module):
         )
 
         self._compiled_rbln_topk_topp_sampler = compile_sampler(
-            rbln_top_k_top_p_sample, compile_context
+            rbln_top_k_top_p_sample, compile_context, device_id
         )
 
     def forward(
@@ -169,6 +176,7 @@ class RBLNSampler(VLLMSampler):
         logprobs_mode: LogprobsMode = "raw_logprobs",
         use_fp64_gumbel: bool = False,
         compile_context: rebel.CompileContext | None = None,
+        device_id: int | None = None,
     ):
         super().__init__(logprobs_mode=logprobs_mode, use_fp64_gumbel=use_fp64_gumbel)
 
@@ -182,7 +190,9 @@ class RBLNSampler(VLLMSampler):
         )
         if logprobs_mode in ("raw_logprobs", "raw_logits"):
             self.topk_topp_sampler = RBLNTopKTopPSampler(
-                logprobs_mode=logprobs_mode, compile_context=compile_context
+                logprobs_mode=logprobs_mode,
+                compile_context=compile_context,
+                device_id=device_id,
             )
         else:
             logger.warning_once(
@@ -191,7 +201,7 @@ class RBLNSampler(VLLMSampler):
             )
 
         self._compiled_greedy_sample = compile_sampler(
-            rbln_greedy_sample, compile_context
+            rbln_greedy_sample, compile_context, device_id
         )
 
     def greedy_sample(

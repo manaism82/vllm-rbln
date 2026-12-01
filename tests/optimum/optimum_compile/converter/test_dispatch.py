@@ -20,10 +20,14 @@ from vllm_rbln.config import build_optimum_rbln_config
 from vllm_rbln.utils.optimum.converter.dispatch import _generate_model_path_name
 
 
-def _vllm_config(user_max_num_batched_tokens=None, dtype=torch.bfloat16):
+def _vllm_config(
+    user_max_num_batched_tokens=None, dtype=torch.bfloat16, optimum_overrides=None
+):
     additional_config = {}
     if user_max_num_batched_tokens is not None:
         additional_config["user_max_num_batched_tokens"] = user_max_num_batched_tokens
+    if optimum_overrides is not None:
+        additional_config["optimum_overrides"] = optimum_overrides
     return SimpleNamespace(
         model_config=SimpleNamespace(
             model="meta-llama/Llama-3.1-8B", max_model_len=8192, dtype=dtype
@@ -56,3 +60,16 @@ class TestGenerateModelPathName:
         name_bf16 = _generate_model_path_name(_vllm_config(dtype=torch.bfloat16))
         name_fp32 = _generate_model_path_name(_vllm_config(dtype=torch.float32))
         assert name_bf16 != name_fp32
+
+    def test_vision_pos_embed_cache_size_does_not_change_hash(self):
+        # A host-side load-time option: the compiled binary is the same.
+        def name(visual):
+            return _generate_model_path_name(
+                _vllm_config(optimum_overrides={"visual": {"device": [0], **visual}})
+            )
+
+        assert (
+            name({"pos_embed_cache_size": 8})
+            == name({})
+            == name({"pos_embed_cache_size": 16})
+        )

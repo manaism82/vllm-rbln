@@ -183,7 +183,8 @@ class OptimumRBLNConfig(RBLNConfigBase):
     optimum_overrides: dict[str, Any] = field(default_factory=dict)
     """Entries for optimum-rbln's own model config, laid over what vllm-rbln
     derives from the vLLM settings when the model is compiled. With a
-    pre-compiled model only the `device` entries apply."""
+    pre-compiled model only the load-time entries apply: `device` and the
+    Qwen3.5 vision encoder's `pos_embed_cache_size`."""
 
     # Snapshots of a vLLM field taken before it is overwritten. vLLM already has
     # the flag, so there is no `--rbln-*` one, but they stay settable: the

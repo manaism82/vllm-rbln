@@ -17,7 +17,10 @@ from unittest.mock import patch
 import torch
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 
-from vllm_rbln.utils.optimum.converter.from_optimum import sync_from_optimum
+from vllm_rbln.utils.optimum.converter.from_optimum import (
+    _keep_only_load_time_keys,
+    sync_from_optimum,
+)
 
 
 def _vllm_config() -> VllmConfig:
@@ -58,3 +61,21 @@ def test_compiled_num_devices_lands_in_the_config(monkeypatch):
     sync_from_optimum(vllm_config, compiled)
 
     assert vllm_config.additional_config.num_devices_per_local_rank == 2
+
+
+def test_overrides_keep_placement_and_vision_cache_size_only():
+    overrides = {
+        "device": [0, 1],
+        "max_seq_len": 4096,
+        "visual": {
+            "device": [2],
+            "pos_embed_cache_size": 4,
+            "max_seq_len": [8192],
+        },
+        "language_model": {"batch_size": 8},
+    }
+
+    assert _keep_only_load_time_keys(overrides) == {
+        "device": [0, 1],
+        "visual": {"device": [2], "pos_embed_cache_size": 4},
+    }

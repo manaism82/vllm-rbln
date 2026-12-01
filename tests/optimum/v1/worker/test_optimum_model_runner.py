@@ -14,8 +14,9 @@
 
 import contextlib
 import tempfile
+from dataclasses import replace
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -40,12 +41,19 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.sample.metadata import SamplingMetadata
 
 import vllm_rbln.v1.worker.optimum_model_runner as runner_module
+from vllm_rbln.model_executor.models.optimum.base import LinearStateRestoreError
 from vllm_rbln.model_executor.models.optimum.model_base import (
     RBLNOptimumMultimodalMixin,
 )
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
+from vllm_rbln.v1.core.prefix_cache_manager import LinearStateSnapshot
 from vllm_rbln.v1.worker.optimum_model_runner import RBLNOptimumModelRunner
 
+from ..models.optimum.test_qwen3_5_linear_state import (
+    KV_NAMES,
+    _FakeKVRuntime,
+    _snapshot_qwen3_5,
+)
 from .utils import MockModelWrapper, _schedule_new_request, fake_load_model
 
 BLOCK_SIZE = 16
@@ -54,7 +62,7 @@ DEVICE = current_platform.device_type
 
 
 # TODO add tests for both `enable_prefix_caching = True` and `False`
-def get_vllm_config(async_scheduling=False):
+def get_vllm_config(async_scheduling=False, enable_prefix_caching=False):
     scheduler_config = SchedulerConfig(
         max_num_seqs=10,
         max_num_batched_tokens=128,
@@ -70,6 +78,7 @@ def get_vllm_config(async_scheduling=False):
     cache_config = CacheConfig(
         block_size=BLOCK_SIZE,
         cache_dtype="auto",
+        enable_prefix_caching=enable_prefix_caching,
     )
     vllm_config = VllmConfig(
         cache_config=cache_config,
@@ -820,3 +829,194 @@ def test_rbln_sampler_runs_on_the_first_language_model_device(
     RBLNOptimumModelRunner(vllm_config, DEVICE)
 
     assert sampler_cls.call_args.kwargs["device_id"] == sampler_device
+
+
+RESTORE = LinearStateSnapshot(slot=0, boundary=4, generation=7)
+CAPTURE = LinearStateSnapshot(slot=1, boundary=8, generation=8)
+PROMPT = list(range(1, 11))
+
+
+def _hybrid_prefix_hit(
+    req_id="req_0", outer_block=3, capture=CAPTURE, finished_req_ids=None
+):
+    """A 10-token prefill that resumes from RESTORE in outer block
+    `outer_block` and fills `capture`; prefix caching splits the 16-token outer
+    blocks into 4-token inner blocks."""
+    scheduler_output = _schedule_new_request(
+        req_id,
+        block_ids=([1, 2, 3],),
+        outer_block_ids=[outer_block],
+        token_ids=PROMPT,
+        cached_length=[RESTORE.boundary],
+        finished_req_ids=finished_req_ids,
+    )
+    scheduler_output.linear_state_restore = RESTORE
+    scheduler_output.linear_state_capture = capture
+    return scheduler_output
+
+
+@pytest.fixture
+def prefix_caching_runner():
+    vllm_config = get_vllm_config(enable_prefix_caching=True)
+    with set_current_vllm_config(vllm_config, check_compile=False):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            local_rank=0,
+            distributed_init_method=f"file://{tempfile.mkstemp()[1]}",
+            backend="gloo",
+        )
+        ensure_model_parallel_initialized(1, 1)
+    runner = RBLNOptimumModelRunner(vllm_config, DEVICE)
+    fake_load_model(runner)
+    return runner
+
+
+def _record_forward(runner, events):
+    forward = runner.model.forward
+
+    def recording_forward(model_input, **kwargs):
+        events.append(("forward", model_input.input_tokens.tolist()))
+        return forward(model_input, **kwargs)
+
+    runner.model.forward = recording_forward
+
+
+def test_execute_model_restores_before_and_captures_after_the_prefill(
+    prefix_caching_runner,
+):
+    runner = prefix_caching_runner
+    events: list[tuple] = []
+    _record_forward(runner, events)
+    runner.model.restore_linear_state_prefix = lambda snapshot, block: events.append(
+        ("restore", snapshot, block)
+    )
+    runner.model.capture_linear_state_prefix = lambda snapshot, block: events.append(
+        ("capture", snapshot, block)
+    )
+
+    runner.execute_model(_hybrid_prefix_hit())
+
+    assert events == [
+        ("restore", RESTORE, 3),
+        ("forward", [PROMPT[RESTORE.boundary :]]),
+        ("capture", CAPTURE, 3),
+    ]
+
+
+@pytest.mark.parametrize(
+    "capture, captures",
+    [
+        pytest.param(CAPTURE, (RESTORE, CAPTURE), id="capture_into_another_slot"),
+        pytest.param(None, (RESTORE,), id="no_capture"),
+        # The scheduler already maps the restored slot to the new capture.
+        pytest.param(
+            LinearStateSnapshot(slot=0, boundary=8, generation=8),
+            (LinearStateSnapshot(slot=0, boundary=8, generation=8),),
+            id="capture_into_the_restored_slot",
+        ),
+    ],
+)
+def test_failed_restore_prefills_the_whole_prompt(
+    prefix_caching_runner, capture, captures
+):
+    runner = prefix_caching_runner
+    scheduler_output = _hybrid_prefix_hit(capture=capture)
+    runner._update_states(scheduler_output)
+    model_input, _ = runner._prepare_inputs(scheduler_output)
+    runner.model.restore_linear_state_prefix = Mock(
+        side_effect=LinearStateRestoreError("stale snapshot")
+    )
+
+    model_input = runner._restore_linear_state_prefix(model_input, scheduler_output)
+
+    runner.model.restore_linear_state_prefix.assert_called_once_with(RESTORE, 3)
+    assert model_input.input_tokens.tolist() == [PROMPT]
+    assert model_input.input_positions.tolist() == [list(range(len(PROMPT)))]
+    assert model_input.linear_state_restore is None
+    assert model_input.linear_state_captures == captures
+
+
+class _MultimodalModelWrapper(MockModelWrapper, RBLNOptimumMultimodalMixin):
+    def build_prefill_forward_inputs(self, model_input):
+        # The positions of the window the runner encoded (_preprocess).
+        return replace(model_input, inputs_embeds=model_input.input_positions)
+
+
+@pytest.mark.parametrize("restored", [True, False], ids=["restored", "failed"])
+def test_multimodal_inputs_are_built_for_the_window_the_restore_leaves(
+    prefix_caching_runner, restored
+):
+    runner = prefix_caching_runner
+    forward = runner.model.forward
+    forward_inputs: list = []
+    runner.model = _MultimodalModelWrapper(runner.scheduler_config.max_num_seqs)
+    runner.model.forward = lambda model_input: (
+        forward_inputs.append(model_input) or forward(model_input)
+    )
+    runner.model.restore_linear_state_prefix = Mock(
+        side_effect=None if restored else LinearStateRestoreError("stale snapshot")
+    )
+    runner.model.capture_linear_state_prefix = Mock()
+
+    runner.execute_model(_hybrid_prefix_hit())
+    runner.execute_model_state = None
+
+    start = RESTORE.boundary if restored else 0
+    (model_input,) = forward_inputs
+    assert model_input.inputs_embeds.tolist() == [list(range(start, len(PROMPT)))]
+
+
+@pytest.mark.parametrize(
+    "held",
+    [
+        pytest.param(None, id="lost_capture"),
+        # The host copy of the prefix the scheduler evicted from slot 0 for
+        # RESTORE, whose own capture never reached the worker.
+        pytest.param(
+            LinearStateSnapshot(slot=0, boundary=12, generation=3),
+            id="stale_generation",
+        ),
+    ],
+)
+def test_a_slot_that_cannot_be_restored_is_captured_again(
+    prefix_caching_runner, held
+):
+    runner = prefix_caching_runner
+    runtime = _FakeKVRuntime(KV_NAMES)
+    store = _snapshot_qwen3_5(runtime)
+    if held is not None:
+        store.capture_linear_state_prefix(held, block=1)
+    runner.model.restore_linear_state_prefix = store.restore_linear_state_prefix
+    runner.model.capture_linear_state_prefix = store.capture_linear_state_prefix
+    prefix = {name: runtime.device[name][3, :, :4].clone() for name in KV_NAMES}
+    runtime.calls.clear()
+
+    with patch.object(runner_module, "logger") as logger:
+        runner.execute_model(_hybrid_prefix_hit())
+    runner.execute_model_state = None
+
+    # The whole prompt was prefilled into outer block 3, and slot 0 now holds
+    # RESTORE under the scheduler's generation.
+    logger.warning.assert_called_once()
+    assert runtime.calls == [
+        *(("get", name, 3, 0, 4) for name in KV_NAMES),
+        *(("get", name, 3, 0, 8) for name in KV_NAMES),
+    ]
+    assert store._snapshot_kv[0][0] == RESTORE
+
+    # The scheduler sends the next request with the prefix to the same slot.
+    events: list[tuple] = []
+    _record_forward(runner, events)
+    runtime.calls.clear()
+
+    runner.execute_model(
+        _hybrid_prefix_hit(
+            "req_1", outer_block=2, capture=None, finished_req_ids=["req_0"]
+        )
+    )
+
+    assert runtime.calls == [("set", name, 2, 0, 4) for name in KV_NAMES]
+    for name in KV_NAMES:
+        assert torch.equal(runtime.device[name][2, :, :4], prefix[name])
+    assert events == [("forward", [PROMPT[RESTORE.boundary :]])]

@@ -82,6 +82,7 @@ from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.model_loader.rbln_model_loader import get_optimum_model
 from vllm_rbln.model_executor.models.optimum import ModelInputForRBLN
+from vllm_rbln.model_executor.models.optimum.base import LinearStateRestoreError
 from vllm_rbln.model_executor.models.optimum.model_base import (
     KVCacheCopyError,
     RBLNOptimumDecoderMixin,
@@ -91,6 +92,7 @@ from vllm_rbln.utils.optimum.bucket import select_bucket_size
 from vllm_rbln.utils.optimum.predicates import is_qwen3_embedding, is_qwen3_reranker
 from vllm_rbln.utils.optimum.registry import get_rbln_model_info
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
+from vllm_rbln.v1.core.prefix_cache_manager import LinearStateSnapshot
 from vllm_rbln.v1.sample import WARM_UP_CONFIGS, RBLNSampler
 from vllm_rbln.v1.sample.ops.top_k_top_p import TOP_P_CLAMP
 from vllm_rbln.v1.sample.rbln_logits_processor import build_rbln_logitsprocs
@@ -420,6 +422,9 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             model_input, num_scheduled_tokens_np = self._prepare_inputs(
                 scheduler_output
             )
+            model_input = self._restore_linear_state_prefix(
+                model_input, scheduler_output
+            )
             if not self.try_copy_prefix_cached_kv(model_input, scheduler_output):
                 model_input, _ = self._prepare_inputs(
                     scheduler_output, use_cached_prefix=False
@@ -453,6 +458,10 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                     token_count=0,
                     # the performance of sampler doesn't depend on token count
                 )
+            for snapshot in model_input.linear_state_captures:
+                self.model.capture_linear_state_prefix(
+                    snapshot, int(model_input.block_tables[0])
+                )
 
         with record_function_or_nullcontext("rbln_model_runner: postprocess"):
             if self.is_pooling_model:
@@ -471,6 +480,42 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             ec_connector_output=ec_connector_output,
         )
         return None
+
+    def _restore_linear_state_prefix(
+        self,
+        model_input: ModelInputForRBLN,
+        scheduler_output: "RBLNSchedulerOutput",
+    ) -> ModelInputForRBLN:
+        """Write a hybrid prefix hit's KV into the request's first outer block.
+
+        A snapshot the worker cannot restore (a capture it never completed, a
+        host copy left from the slot's previous capture, a rebel KV API error)
+        turns the step into a full prefill that captures the snapshot again: the
+        scheduler cannot learn of the failure and keeps sending this prefix's
+        hits to the slot, so re-capturing what it believes the slot holds is
+        what lets the next hit restore. The request's prefill_stats, set when it
+        was scheduled, still count the boundary as cached.
+        """
+        snapshot = model_input.linear_state_restore
+        if snapshot is None:
+            return model_input
+        try:
+            self.model.restore_linear_state_prefix(
+                snapshot, int(model_input.block_tables[0])
+            )
+        except LinearStateRestoreError as e:
+            logger.warning(
+                "Request %s: cannot restore %s (%s); prefilling the whole "
+                "prompt, which captures slot %d again.",
+                model_input.running_requests_ids[0],
+                snapshot,
+                e,
+                snapshot.slot,
+            )
+            model_input, _ = self._prepare_inputs(
+                scheduler_output, use_cached_prefix=False
+            )
+        return model_input
 
     def try_copy_prefix_cached_kv(
         self,
@@ -700,6 +745,18 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         if mrope_positions is not None:
             mrope_positions = mrope_positions.unsqueeze(1)
 
+        restore = scheduler_output.linear_state_restore
+        captures: tuple[LinearStateSnapshot, ...] = ()
+        if scheduler_output.linear_state_capture is not None:
+            captures = (scheduler_output.linear_state_capture,)
+        if restore is not None and not use_cached_prefix:
+            # Prefilled from the start instead: the scheduler still maps the slot
+            # to `restore`, so capture it again unless this prefill's own capture
+            # into that slot supersedes it.
+            if all(capture.slot != restore.slot for capture in captures):
+                captures = (restore, *captures)
+            restore = None
+
         return ModelInputForRBLN(
             input_tokens=torch.tensor(prompt_tokens, dtype=torch.int64).unsqueeze(0),
             input_positions=torch.arange(
@@ -716,6 +773,8 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
             cache_slot_ids=torch.tensor(
                 [scheduler_output.cache_slot_id_dict[req_id]], dtype=torch.int16
             ),
+            linear_state_restore=restore,
+            linear_state_captures=captures,
         )
 
     def _prepare_decode(

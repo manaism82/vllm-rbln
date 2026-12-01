@@ -16,6 +16,8 @@ from dataclasses import dataclass
 import torch
 from vllm.multimodal.inputs import BatchedTensorInputs
 
+from vllm_rbln.v1.core.prefix_cache_manager import LinearStateSnapshot
+
 
 # FIXME(eunji): In original vLLM, this dataclasss is located in model_runner.
 # And it makes available to decouple the vllm logic and hf model logic
@@ -69,6 +71,16 @@ class ModelInputForRBLN:
     # MRoPE models: the (t, h, w) positions of the tokens above as
     # [3, padded_batch_size, seq_len], 0 in the padding rows. None otherwise.
     mrope_positions: torch.Tensor | None = None
+    # Hybrid prefill only: the linear-state snapshot it resumes from and the ones
+    # it fills (see LinearStateSnapshotPool). A prefill that falls back from a
+    # restore it could not serve also captures that snapshot again.
+    linear_state_restore: LinearStateSnapshot | None = None
+    linear_state_captures: tuple[LinearStateSnapshot, ...] = ()
+
+
+class LinearStateRestoreError(RuntimeError):
+    """The snapshot could not be written back; the whole prompt must be
+    prefilled instead."""
 
 
 version_error = RuntimeError(

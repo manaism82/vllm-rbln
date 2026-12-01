@@ -57,6 +57,7 @@ def create_scheduler(
     async_scheduling: bool = False,
     outer_block_size: int = 16,
     enable_prefix_caching: bool = False,
+    linear_state_snapshot_slots: int = 0,
 ) -> RBLNOptimumScheduler:
     """Create RBLNOptimumscheduler under test.
 
@@ -122,6 +123,10 @@ def create_scheduler(
         ],
     )
     cache_config.num_gpu_blocks = num_blocks
+    # Derived from the compiled artifact, which these tests do not have.
+    vllm_config.additional_config.linear_state_snapshot_slots = (
+        linear_state_snapshot_slots
+    )
     scheduler_cls = RBLNOptimumScheduler
     return scheduler_cls(
         vllm_config=vllm_config,

@@ -206,6 +206,10 @@ class OptimumRBLNConfig(RBLNConfigBase):
     """`RBLNParams.image_prefill_chunk_size`, the image-prefill buckets
     (gemma3/gemma4) the scheduler pads against."""
 
+    linear_state_snapshot_slots: int = field(default=0, metadata=_DERIVED)
+    """Linear-state snapshot rows of a hybrid artifact that serves prefix
+    caching (see `LinearStateSnapshotPool`); 0 when prefix caching is off."""
+
     cached_model_path: str | None = field(default=None, metadata=_DERIVED)
     """Where the compile cache holds, or will put, this model's artifact. Built
     from the fields above, so it cannot key the cache it names."""

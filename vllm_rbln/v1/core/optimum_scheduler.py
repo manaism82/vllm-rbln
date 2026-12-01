@@ -47,6 +47,7 @@ from vllm.v1.utils import record_function_or_nullcontext
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
+from vllm_rbln.v1.core.prefix_cache_manager import LinearStateSnapshot
 
 logger = init_logger(__name__)
 
@@ -70,6 +71,9 @@ class RBLNSchedulerOutput(SchedulerOutput):
         scheduled request. The id is the request's row in the per-sequence
         on-device caches (sliding-window KV, linear-attention state), pinned
         for the request's lifetime.
+    linear_state_restore, linear_state_capture: LinearStateSnapshot | None
+        Hybrid artifacts: the snapshot the prefill resumes from (cached_length
+        is [its boundary]) and the one it fills.
     """
 
     block_table_dict: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -77,6 +81,8 @@ class RBLNSchedulerOutput(SchedulerOutput):
     cached_length: list[int] = field(default_factory=list)
     dummy_block: int | None = None
     cache_slot_id_dict: dict[str, int] = field(default_factory=dict)
+    linear_state_restore: LinearStateSnapshot | None = None
+    linear_state_capture: LinearStateSnapshot | None = None
 
 
 class RBLNOptimumScheduler(Scheduler):
@@ -254,6 +260,7 @@ class RBLNOptimumScheduler(Scheduler):
             prefill_chunk_size=prefill_chunk_size,
             image_prefill_chunk_size=image_prefill_chunk_size,
             needs_chunked_prefill_pad=needs_chunked_prefill_pad,
+            linear_state_snapshot_slots=rbln_config.linear_state_snapshot_slots,
         )
         self.perf_metrics: ModelMetrics | None = None
         if self.log_stats and vllm_config.observability_config.enable_mfu_metrics:
@@ -339,6 +346,8 @@ class RBLNOptimumScheduler(Scheduler):
         cached_block_table: list[int] = []
         cached_length: list[int] = []
         dummy_block: int | None = None
+        linear_state_restore: LinearStateSnapshot | None = None
+        linear_state_capture: LinearStateSnapshot | None = None
 
         # NOTE The scheduling process is changed like below.
         # (1) vllm-rbln distinguishes
@@ -440,24 +449,37 @@ class RBLNOptimumScheduler(Scheduler):
                     num_new_local_computed_tokens,
                     request.shared_prefix_boundary,
                 ) = self.kv_cache_manager.get_computed_blocks(request)
-                self.kv_cache_manager.record_prefix_cache_stats(
-                    request, num_new_local_computed_tokens
-                )
+                num_prefix_cache_hits = num_new_local_computed_tokens
 
                 # Get the cached blocks for prefix caching.
                 # using new_computed_blocks, num_new_local_computed_tokens
                 if self.cache_config.enable_prefix_caching:
-                    (
-                        cached_block_table,
-                        cached_length,
-                    ) = self.kv_cache_manager.get_prefix_cached_blocks(
-                        request,
-                        new_computed_blocks,
-                        num_new_local_computed_tokens,
-                    )
+                    snapshot_pool = self.kv_cache_manager.linear_state_snapshot_pool
+                    if snapshot_pool is None:
+                        (
+                            cached_block_table,
+                            cached_length,
+                        ) = self.kv_cache_manager.get_prefix_cached_blocks(
+                            request,
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                        )
+                    else:
+                        # Hybrid artifacts never read another request's outer
+                        # block, so the inner-block hits above are not reused;
+                        # only the restored snapshot is.
+                        linear_state_restore, linear_state_capture = (
+                            snapshot_pool.plan(request)
+                        )
+                        if linear_state_restore is not None:
+                            cached_length = [linear_state_restore.boundary]
+                        num_prefix_cache_hits = sum(cached_length)
 
                     # Update the block table to the return output.
                     self.update_block_table_dict(request, block_table_dict)
+                self.kv_cache_manager.record_prefix_cache_stats(
+                    request, num_prefix_cache_hits
+                )
 
                 if request.prefill_stats is not None:
                     num_local_cached_tokens = sum(cached_length)
@@ -673,6 +695,8 @@ class RBLNOptimumScheduler(Scheduler):
             cache_slot_id_dict={
                 req_id: self._cache_slot_ids[req_id] for req_id in num_scheduled_tokens
             },
+            linear_state_restore=linear_state_restore,
+            linear_state_capture=linear_state_capture,
         )
 
         # Build the connector meta for ECConnector.

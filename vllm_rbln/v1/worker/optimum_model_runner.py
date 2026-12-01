@@ -82,7 +82,10 @@ from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.model_loader.rbln_model_loader import get_optimum_model
 from vllm_rbln.model_executor.models.optimum import ModelInputForRBLN
-from vllm_rbln.model_executor.models.optimum.base import LinearStateRestoreError
+from vllm_rbln.model_executor.models.optimum.base import (
+    LinearStateCaptureError,
+    LinearStateRestoreError,
+)
 from vllm_rbln.model_executor.models.optimum.model_base import (
     KVCacheCopyError,
     RBLNOptimumDecoderMixin,
@@ -459,9 +462,22 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                     # the performance of sampler doesn't depend on token count
                 )
             for snapshot in model_input.linear_state_captures:
-                self.model.capture_linear_state_prefix(
-                    snapshot, int(model_input.block_tables[0])
-                )
+                # The prefill's output does not depend on the capture, and the
+                # slot's host copy is already dropped: the next hit on the slot
+                # fails the restore, prefills the whole prompt and captures again.
+                try:
+                    self.model.capture_linear_state_prefix(
+                        snapshot, int(model_input.block_tables[0])
+                    )
+                except LinearStateCaptureError as e:
+                    logger.warning(
+                        "Request %s: cannot capture %s (%s); slot %d holds "
+                        "nothing until the next hit on it captures it again.",
+                        model_input.running_requests_ids[0],
+                        snapshot,
+                        e,
+                        snapshot.slot,
+                    )
 
         with record_function_or_nullcontext("rbln_model_runner: postprocess"):
             if self.is_pooling_model:

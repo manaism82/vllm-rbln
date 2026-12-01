@@ -1020,3 +1020,44 @@ def test_a_slot_that_cannot_be_restored_is_captured_again(
     for name in KV_NAMES:
         assert torch.equal(runtime.device[name][2, :, :4], prefix[name])
     assert events == [("forward", [PROMPT[RESTORE.boundary :]])]
+
+
+def test_a_failed_capture_is_logged_and_the_next_hit_captures_again(
+    prefix_caching_runner,
+):
+    runner = prefix_caching_runner
+    scheduler_output = _hybrid_prefix_hit()
+    scheduler_output.cached_length = []
+    scheduler_output.linear_state_restore = None
+    runtime = _FakeKVRuntime(KV_NAMES)
+    store = _snapshot_qwen3_5(runtime)
+    runner.model.restore_linear_state_prefix = store.restore_linear_state_prefix
+    runner.model.capture_linear_state_prefix = store.capture_linear_state_prefix
+    runtime.failing.add("get")
+
+    with patch.object(runner_module, "logger") as logger:
+        runner.execute_model(scheduler_output)
+
+    # The prefill's step completes; only the snapshot is lost.
+    assert runner.execute_model_state is not None
+    runner.execute_model_state = None
+    logger.warning.assert_called_once()
+    message = logger.warning.call_args.args[0] % logger.warning.call_args.args[1:]
+    assert "req_0" in message and str(CAPTURE) in message
+    assert CAPTURE.slot not in store._snapshot_kv
+
+    # The scheduler still maps the slot to CAPTURE and sends the next request
+    # with the prefix to it: the restore finds nothing, so the whole prompt is
+    # prefilled and the slot captured again.
+    runtime.failing.clear()
+    next_hit = _hybrid_prefix_hit(
+        "req_1", outer_block=2, capture=None, finished_req_ids=["req_0"]
+    )
+    next_hit.cached_length = [CAPTURE.boundary]
+    next_hit.linear_state_restore = CAPTURE
+    runtime.calls.clear()
+
+    runner.execute_model(next_hit)
+
+    assert runtime.calls == [("get", name, 2, 0, CAPTURE.boundary) for name in KV_NAMES]
+    assert store._snapshot_kv[CAPTURE.slot][0] == CAPTURE

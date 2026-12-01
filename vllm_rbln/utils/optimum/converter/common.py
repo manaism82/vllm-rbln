@@ -123,6 +123,14 @@ def update_hybrid_prefix_caching(
     if cache_config.enable_prefix_caching:
         if linear_state_snapshot_slots > 0:
             rbln_config.linear_state_snapshot_slots = linear_state_snapshot_slots
+            # vLLM's own startup lines still say prefix caching switched this
+            # model to the experimental 'align' mode.
+            logger.info(
+                "Qwen3.5 snapshot prefix caching: K=%d slots, mamba_cache_mode "
+                "reset to none (the earlier vLLM align/experimental lines do "
+                "not apply).",
+                linear_state_snapshot_slots,
+            )
         else:
             logger.warning(
                 "Prefix caching is disabled: this hybrid (linear-attention) "

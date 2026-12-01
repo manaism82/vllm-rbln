@@ -27,7 +27,11 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.v1.core.prefix_cache_manager import LinearStateSnapshot
 
-from .base import LinearStateRestoreError, ModelInputForRBLN
+from .base import (
+    LinearStateCaptureError,
+    LinearStateRestoreError,
+    ModelInputForRBLN,
+)
 from .qwen2_vl import RBLNOptimumQwen2_5_VLForConditionalGeneration, split_by_grid_thw
 
 logger = init_logger(__name__)
@@ -391,7 +395,15 @@ class RBLNOptimumQwen3_5ForConditionalGeneration(
         runtime = self.get_prefill_decoder().runtime
         kv = {}
         for name, (buffer, raw) in self._kv_mirrors.items():
-            runtime.get_kv_cache_for_layer(name, block, 0, snapshot.boundary, buffer)
+            try:
+                runtime.get_kv_cache_for_layer(
+                    name, block, 0, snapshot.boundary, buffer
+                )
+            except RuntimeError as e:
+                raise LinearStateCaptureError(
+                    f"get_kv_cache_for_layer({name!r}, block={block}, "
+                    f"size={snapshot.boundary}) failed: {e}"
+                ) from e
             kv[name] = torch.stack([raw[run] for run in runs])
         self._snapshot_kv[snapshot.slot] = (snapshot, kv)
 

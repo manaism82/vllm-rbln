@@ -220,6 +220,11 @@ class TestUpdateHybridPrefixCaching:
         assert cache_config.mamba_cache_mode == "none"
         assert cache_config.mamba_block_size == self.MAX_MODEL_LEN
         assert vllm_config.additional_config.linear_state_snapshot_slots == 8
+        # Operators read this line against vLLM's earlier 'align' warning.
+        logger.info.assert_called_once()
+        message = logger.info.call_args.args[0] % logger.info.call_args.args[1:]
+        assert message.startswith("Qwen3.5 snapshot prefix caching: K=8 slots,")
+        assert "mamba_cache_mode reset to none" in message
         logger.warning.assert_not_called()
 
     def test_no_snapshot_slots_disables_prefix_caching_with_a_warning(self):
@@ -234,6 +239,7 @@ class TestUpdateHybridPrefixCaching:
         assert cache_config.mamba_block_size == self.MAX_MODEL_LEN
         assert vllm_config.additional_config.linear_state_snapshot_slots == 0
         logger.warning.assert_called_once()
+        logger.info.assert_not_called()
 
     def test_prefix_caching_off_publishes_no_slots(self):
         vllm_config = self._vllm_config(enable_prefix_caching=False)

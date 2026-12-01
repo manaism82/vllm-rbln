@@ -46,7 +46,10 @@ from vllm_rbln.model_executor.models.optimum.model_base import (
     RBLNOptimumMultimodalMixin,
 )
 from vllm_rbln.v1.core.optimum_scheduler import RBLNSchedulerOutput
-from vllm_rbln.v1.core.prefix_cache_manager import LinearStateSnapshot
+from vllm_rbln.v1.core.prefix_cache_manager import (
+    LinearStateSnapshot,
+    RBLNPrefixKVCacheManager,
+)
 from vllm_rbln.v1.worker.optimum_model_runner import RBLNOptimumModelRunner
 
 from ..models.optimum.test_qwen3_5_linear_state import (
@@ -557,6 +560,56 @@ def test_prepare_decode_pins_rows_the_model_names(model_runner):
     assert model_input.cache_slot_ids[3, 0] == 3
     assert model_input.cache_slot_ids[0, 0] == 0
     assert model_input.block_tables[3, 0] != model_input.block_tables[1, 0]
+
+
+@pytest.mark.parametrize("pin_rows", [False, True], ids=["running", "pinned"])
+@pytest.mark.parametrize("scratch", [True, False], ids=["scratch", "no_scratch"])
+def test_prepare_decode_sends_valid_prefix_cache_block_ids(
+    prefix_caching_runner, pin_rows, scratch
+):
+    """A decode step holding a 3-block row next to a 1-block row: the kernel
+    reads every row's slot of a partition live for any row, so every id the
+    runner hands the device must be a compiled block."""
+    runner = prefix_caching_runner
+    num_compiled_blocks = len(runner.available_blocks)
+    # Built like the scheduler's (4-token inner blocks); its pool is not
+    # full-block, so it keeps one block past its own for padding.
+    manager = RBLNPrefixKVCacheManager(
+        ob_size=BLOCK_SIZE,
+        ib_size=4,
+        max_model_len=runner.max_model_len,
+        max_num_seqs=runner.scheduler_config.max_num_seqs,
+        num_inner_blocks=(num_compiled_blocks - 1) * (BLOCK_SIZE // 4),
+    )
+    manager.allocate_blocks("long", 0, list(range(10)))  # 40 tokens
+    manager.allocate_blocks("short", 0, [10, 11])  # 5 tokens
+    runner._update_states(
+        _schedule_new_request("long", "short", block_ids=([1],), outer_block_ids=[0])
+    )
+    for req_id, position in (("long", 40), ("short", 5)):
+        req_index = runner.input_batch.req_id_to_index[req_id]
+        runner.input_batch.num_computed_tokens_cpu[req_index] = position
+    if pin_rows:
+        runner.model.decode_layout = lambda slots, block_tables: (
+            runner.model.decoder_batch_size,
+            slots.to(torch.long),
+        )
+
+    model_input = runner._prepare_decode(
+        SimpleNamespace(
+            block_table_dict={r: manager.get_blocks(r) for r in ("long", "short")},
+            cache_slot_id_dict={"long": 3, "short": 0},
+            dummy_block=manager.get_dummy_block() if scratch else None,
+        )
+    )
+
+    tables = model_input.block_tables
+    assert tables.shape[0] == runner.model.decoder_batch_size
+    assert ((tables >= 0) & (tables < num_compiled_blocks)).all(), tables
+    rows = torch.arange(tables.shape[0])[model_input.batch_rows].tolist()
+    for req_id, row in zip(runner.input_batch.req_ids, rows):
+        own_blocks = manager.get_block_ids(req_id)
+        assert tables[row, : len(own_blocks)].tolist() == own_blocks
 
 
 def test_execute_model_keeps_the_running_rows_of_the_padded_decode_batch(

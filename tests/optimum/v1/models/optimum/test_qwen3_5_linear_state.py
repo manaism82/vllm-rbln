@@ -501,7 +501,7 @@ class TestLinearStateSnapshotKV:
         # rebel's copy_kv_cache rewrites the linear-attention state rows too.
         runtime = _FakeKVRuntime(KV_NAMES)
         obj = _snapshot_qwen3_5(runtime)
-        block_tables = torch.tensor([1, -1], dtype=torch.int16)
+        block_tables = torch.tensor([1, 0], dtype=torch.int16)
 
         obj.copy_cached_kv_blocks([], [], block_tables)
         with pytest.raises(RuntimeError, match="linear-attention state"):

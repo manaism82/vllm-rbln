@@ -216,3 +216,17 @@ class RBLNOptimumQwen3_5ForConditionalGeneration(
             position_embed=model_input.position_embed,
             block_tables=model_input.block_tables,
         ).logits
+
+
+class RBLNOptimumQwen3_5MoeForConditionalGeneration(
+    RBLNOptimumQwen3_5ForConditionalGeneration
+):
+    """
+    Vision-language Qwen3.5-MoE (Qwen3.5/3.6-35B-A3B) for RBLN.
+
+    The sparse MoE blocks are lowered inside the compiled language model, so
+    from the serving side it is a plain Qwen3.5: linear-attention state slots
+    (decode_layout / batch_idx), mRoPE and the multimodal prefill are shared.
+    """
+
+    pass

@@ -73,6 +73,10 @@ _RBLN_MULTIMODAL_MODELS = {
         "qwen3_5",
         "RBLNQwen3_5ForConditionalGeneration",
     ),
+    "Qwen3_5MoeForConditionalGeneration": (
+        "qwen3_5_moe",
+        "RBLNQwen3_5MoeForConditionalGeneration",
+    ),
     "Qwen3ASRForConditionalGeneration": (
         "qwen3_asr",
         "RBLNQwen3ASRForConditionalGeneration",

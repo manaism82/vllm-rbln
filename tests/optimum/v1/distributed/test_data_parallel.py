@@ -1,0 +1,200 @@
+# Copyright 2026 Rebellions Inc. All rights reserved.
+
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at:
+
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Data parallel ranks on the optimum model path: the front process sizes each
+rank's share of the NPUs, and the worker narrows its process to that share."""
+
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+from vllm.v1.worker.worker_base import WorkerBase
+
+import vllm_rbln.v1.worker.utils as worker_utils
+from vllm_rbln.config import OptimumRBLNConfig
+from vllm_rbln.platform.optimum_impl import place_data_parallel_ranks
+from vllm_rbln.v1.worker.optimum_worker import RBLNOptimumWorker
+
+ENV = "RBLN_VISIBLE_DEVICES"
+
+
+@pytest.fixture(autouse=True)
+def unset_visible_devices(monkeypatch):
+    # Restored at teardown whatever the worker writes in between.
+    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delenv("RBLN_NPUS_PER_DEVICE", raising=False)
+
+
+@pytest.fixture
+def eight_npus(monkeypatch):
+    monkeypatch.setattr(
+        worker_utils, "get_rbln_owned_card_indices", lambda: list(range(8))
+    )
+
+
+def _front_config(
+    model_dir,
+    *,
+    data_parallel_size=2,
+    data_parallel_size_local=None,
+    assigned_physical_gpu_ids=None,
+    overrides=None,
+):
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=data_parallel_size,
+            data_parallel_size_local=(
+                data_parallel_size
+                if data_parallel_size_local is None
+                else data_parallel_size_local
+            ),
+            assigned_physical_gpu_ids=assigned_physical_gpu_ids,
+        ),
+        model_config=SimpleNamespace(model=str(model_dir)),
+        additional_config=OptimumRBLNConfig(optimum_overrides=overrides or {}),
+    )
+
+
+def _compiled(tmp_path, lm_devices=1, visual_devices=1):
+    """A compiled directory laid out like a Qwen3.5 VLM's `rbln_config.json`."""
+    (tmp_path / "rbln_config.json").write_text(
+        json.dumps(
+            {
+                "_compile_cfgs": [{"num_devices": lm_devices}] * 2,
+                "visual": {"_compile_cfgs": [{"num_devices": visual_devices}]},
+            }
+        )
+    )
+    return tmp_path
+
+
+def test_a_single_rank_is_left_alone(tmp_path, eight_npus):
+    config = _front_config(_compiled(tmp_path), data_parallel_size=1)
+    place_data_parallel_ranks(config)
+    assert config.additional_config.data_parallel_size_local == 1
+    assert config.additional_config.num_devices_per_dp_rank == 1
+
+
+def test_each_rank_of_a_one_npu_model_holds_one_npu(tmp_path, eight_npus):
+    config = _front_config(_compiled(tmp_path), data_parallel_size=8)
+    place_data_parallel_ranks(config)
+    assert config.additional_config.data_parallel_size_local == 8
+    assert config.additional_config.num_devices_per_dp_rank == 1
+
+
+def test_the_largest_submodule_sizes_the_rank(tmp_path, eight_npus):
+    config = _front_config(_compiled(tmp_path, lm_devices=1, visual_devices=2))
+    place_data_parallel_ranks(config)
+    assert config.additional_config.num_devices_per_dp_rank == 2
+
+
+def test_an_npu_the_overrides_place_a_submodule_on_widens_the_rank(
+    tmp_path, eight_npus
+):
+    # Language model on two NPUs, the vision encoder on a third of its own.
+    config = _front_config(
+        _compiled(tmp_path, lm_devices=2),
+        overrides={"device": [0, 1], "visual": {"device": [2]}},
+    )
+    place_data_parallel_ranks(config)
+    assert config.additional_config.num_devices_per_dp_rank == 3
+
+
+def test_more_ranks_than_npus_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_utils, "get_rbln_owned_card_indices", lambda: [0, 1])
+    config = _front_config(_compiled(tmp_path), data_parallel_size=4)
+    with pytest.raises(ValueError, match="need 4 NPUs; this process sees 2"):
+        place_data_parallel_ranks(config)
+
+
+def test_device_ids_cannot_describe_a_multi_npu_rank(tmp_path, eight_npus):
+    config = _front_config(
+        _compiled(tmp_path, lm_devices=2), assigned_physical_gpu_ids=[0, 2]
+    )
+    with pytest.raises(ValueError, match="--device-ids"):
+        place_data_parallel_ranks(config)
+
+
+def _fake_super_init(self, vllm_config, local_rank, rank, **kwargs):
+    # WorkerBase.__init__ without the device setup this file does not cover.
+    self.vllm_config = vllm_config
+    self.parallel_config = vllm_config.parallel_config
+    self.local_rank = local_rank
+    self.rank = rank
+
+
+def _worker(
+    monkeypatch,
+    *,
+    replicas,
+    num_devices=1,
+    dp_rank_local=None,
+    assigned=None,
+):
+    monkeypatch.setattr(WorkerBase, "__init__", _fake_super_init)
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_rank_local=dp_rank_local,
+            assigned_physical_gpu_ids=assigned,
+        ),
+        profiler_config=SimpleNamespace(torch_profiler_dir=None),
+        additional_config=OptimumRBLNConfig(
+            data_parallel_size_local=replicas, num_devices_per_dp_rank=num_devices
+        ),
+    )
+    return RBLNOptimumWorker(
+        vllm_config, local_rank=0, rank=0, distributed_init_method="tcp://x"
+    )
+
+
+def test_a_single_local_rank_keeps_the_visible_npus(monkeypatch):
+    monkeypatch.setenv(ENV, "4,5")
+    _worker(monkeypatch, replicas=1)
+    assert os.environ[ENV] == "4,5"
+
+
+def test_an_unset_variable_stays_unset_for_a_single_local_rank(monkeypatch):
+    _worker(monkeypatch, replicas=1)
+    assert ENV not in os.environ
+
+
+@pytest.mark.parametrize(
+    "assigned",
+    [
+        pytest.param(None, id="independent-rank-without-a-mapping"),
+        pytest.param([1], id="vllm-mapping"),
+    ],
+)
+def test_a_rank_takes_its_own_npu(monkeypatch, assigned):
+    _worker(monkeypatch, replicas=2, dp_rank_local=1, assigned=assigned)
+    assert os.environ[ENV] == "1"
+
+
+def test_a_rank_takes_its_npu_from_the_visible_pool(monkeypatch):
+    monkeypatch.setenv(ENV, "4,5,6,7")
+    _worker(monkeypatch, replicas=4, dp_rank_local=2)
+    assert os.environ[ENV] == "6"
+
+
+def test_device_ids_choose_a_one_npu_rank(monkeypatch):
+    _worker(monkeypatch, replicas=2, dp_rank_local=1, assigned=[6])
+    assert os.environ[ENV] == "6"
+
+
+def test_a_multi_npu_rank_takes_a_contiguous_slice(monkeypatch):
+    # vLLM's mapping holds one NPU per rank, so it cannot describe this one.
+    _worker(monkeypatch, replicas=2, num_devices=3, dp_rank_local=1, assigned=[1])
+    assert os.environ[ENV] == "3,4,5"
+    assert "RBLN_NPUS_PER_DEVICE" not in os.environ

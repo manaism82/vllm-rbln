@@ -96,6 +96,71 @@ def check_and_update(vllm_config: "VllmConfig") -> None:
 
     disable_unsupported_prefix_caching(vllm_config)
     sync_vllm_and_optimum(vllm_config)
+    place_data_parallel_ranks(vllm_config)
+
+
+def place_data_parallel_ranks(vllm_config: "VllmConfig") -> None:
+    """Size each local data parallel rank's share of the NPUs for its worker.
+
+    Every rank is handed the same `optimum_overrides`, so the worker narrows the
+    device-control variable to its own NPUs and the ids in the overrides become
+    offsets inside them. Sized here because vLLM resets an independent rank's
+    parallel config to a single rank before its worker starts.
+    """
+    from vllm_rbln.utils.optimum.converter.params import load_compiled_rbln_config
+    from vllm_rbln.utils.optimum.paths import is_compiled_dir
+    from vllm_rbln.v1.worker.utils import get_rbln_owned_card_indices
+
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.data_parallel_size == 1:
+        return
+    rbln_config = vllm_config.additional_config
+    if is_compiled_dir(vllm_config.model_config.model):
+        compiled_devices = _most_devices(load_compiled_rbln_config(vllm_config))
+    else:
+        compiled_devices = rbln_config.num_devices_per_local_rank
+    num_devices = max(
+        compiled_devices, _highest_device_id(rbln_config.optimum_overrides) + 1
+    )
+    if num_devices > 1 and parallel_config.assigned_physical_gpu_ids is not None:
+        raise ValueError(
+            "--device-ids names one NPU per data parallel rank, and a rank of this "
+            f"model needs {num_devices}. Narrow RBLN_VISIBLE_DEVICES instead."
+        )
+    local_ranks = parallel_config.data_parallel_size_local
+    available = len(get_rbln_owned_card_indices())
+    if local_ranks * num_devices > available:
+        raise ValueError(
+            f"{local_ranks} local data parallel ranks of {num_devices} NPU(s) each "
+            f"need {local_ranks * num_devices} NPUs; this process sees {available}."
+        )
+    rbln_config.data_parallel_size_local = local_ranks
+    rbln_config.num_devices_per_dp_rank = num_devices
+
+
+def _most_devices(compiled_rbln_config: dict) -> int:
+    """The most NPUs any submodule of a compiled `rbln_config.json` runs on."""
+    counts = [compiled_rbln_config.get("num_devices") or 1]
+    counts += [
+        entry.get("num_devices") or 1
+        for entry in compiled_rbln_config.get("_compile_cfgs") or []
+    ]
+    counts += [
+        _most_devices(sub)
+        for sub in compiled_rbln_config.values()
+        if isinstance(sub, dict)
+    ]
+    return max(counts)
+
+
+def _highest_device_id(overrides: dict) -> int:
+    """The highest NPU id a `device` entry names anywhere in the overrides, or -1."""
+    device = overrides.get("device")
+    ids = device if isinstance(device, list) else [] if device is None else [device]
+    nested = [
+        _highest_device_id(sub) for sub in overrides.values() if isinstance(sub, dict)
+    ]
+    return max([-1, *ids, *nested])
 
 
 def _disable_prefix_caching(vllm_config: "VllmConfig", reason: str) -> None:

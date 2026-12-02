@@ -219,6 +219,15 @@ class OptimumRBLNConfig(RBLNConfigBase):
     """Set once num_gpu_blocks is derived from the compiled model, so the second
     run of the sync in EngineCore does not derive it again."""
 
+    data_parallel_size_local: int = field(default=1, metadata=_DERIVED)
+    """Data parallel ranks on this host, as the front process saw them. An engine
+    that vLLM runs as an independent rank resets its own parallel config to one
+    rank, and its worker still has to find its share of the NPUs and CPUs."""
+
+    num_devices_per_dp_rank: int = field(default=1, metadata=_DERIVED)
+    """NPUs one data parallel rank holds: the most any compiled submodule uses, or
+    one past the highest NPU id `optimum_overrides` places a submodule on."""
+
     def compute_hash(self) -> str:
         """Hash of the fields that change the compiled artifact.
 

@@ -28,6 +28,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.ec_transfer import ensure_ec_transfer_initialized
 from vllm.lora.request import LoRARequest
+from vllm.platforms import current_platform
 from vllm.tasks import SupportedTask
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.core.kv_cache_utils import get_uniform_page_size
@@ -63,6 +64,7 @@ class RBLNOptimumWorker(WorkerBase):
             distributed_init_method=distributed_init_method,
             is_driver_worker=is_driver_worker,
         )
+        self._init_device_env()
 
         profiler_config = vllm_config.profiler_config
         # Set up profiler if profiling is enabled
@@ -91,6 +93,35 @@ class RBLNOptimumWorker(WorkerBase):
             )
         else:
             self.profiler = None
+
+    def _init_device_env(self) -> None:
+        """Narrow the device-control variable to this data parallel rank's NPUs.
+
+        Runs before anything in this process opens an NPU. The model, the vision
+        encoder and the sampler all follow the narrowed list, so the ids their
+        `optimum_overrides` give become offsets inside this rank's NPUs. With a
+        single local rank the variable is left as the user set it.
+        """
+        rbln_config = self.vllm_config.additional_config
+        if rbln_config.data_parallel_size_local == 1:
+            return
+        num_devices = rbln_config.num_devices_per_dp_rank
+        assigned = self.parallel_config.assigned_physical_gpu_ids
+        if num_devices == 1 and assigned is not None:
+            # vLLM's pick of one NPU per rank, which honours --device-ids.
+            selected = assigned
+        else:
+            dp_rank = self.parallel_config.data_parallel_rank_local
+            assert dp_rank is not None, "a data parallel worker has a local rank"
+            selected = [
+                current_platform.visible_device_id_to_physical_device_id(
+                    dp_rank * num_devices + offset
+                )
+                for offset in range(num_devices)
+            ]
+        env_var = current_platform.device_control_env_var
+        os.environ[env_var] = ",".join(str(device) for device in selected)
+        logger.info("Data parallel rank uses %s=%s", env_var, os.environ[env_var])
 
     def init_device(self) -> None:
         allocated_cpus = len(os.sched_getaffinity(0))

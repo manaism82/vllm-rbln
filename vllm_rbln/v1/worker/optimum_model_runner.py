@@ -197,10 +197,11 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                 "Pass --no-rbln-use-custom-sampler to use the CPU sampler, which "
                 "supports fp64 Gumbel-noise sampling."
             )
-            # This path leaves RBLN_VISIBLE_DEVICES alone: optimum_overrides
-            # `device` places the model, in ids over every NPU the process sees.
-            # The sampler takes the language model's first NPU in that space; a
-            # `language_model` / `text_model` `device` wins, as in optimum-rbln.
+            # optimum_overrides `device` places the model, in ids over the NPUs
+            # the process sees (only its own under data parallelism, see
+            # RBLNOptimumWorker._init_device_env). The sampler takes the language
+            # model's first NPU in that space; a `language_model` / `text_model`
+            # `device` wins, as in optimum-rbln.
             overrides = rbln_config.optimum_overrides
             lm_overrides = (
                 overrides.get("language_model") or overrides.get("text_model") or {}

@@ -17,10 +17,12 @@ rank's share of the NPUs, and the worker narrows its process to that share."""
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.worker.worker_base import WorkerBase
 
 import vllm_rbln.v1.worker.utils as worker_utils
@@ -125,6 +127,59 @@ def test_an_npu_the_overrides_place_a_submodule_on_widens_the_rank(
     config = _front_config(_compiled(tmp_path, lm_devices=2), overrides=overrides)
     place_data_parallel_ranks(config)
     assert config.additional_config.num_devices_per_dp_rank == 3
+
+
+# Ranks on one host share the cache root even when each is launched on its own.
+@pytest.mark.parametrize("local_ranks", [2, 1])
+def test_a_model_still_to_be_compiled_is_refused(tmp_path, local_ranks):
+    config = _front_config(tmp_path, data_parallel_size_local=local_ranks)
+    with pytest.raises(ValueError, match="would compile this model"):
+        place_data_parallel_ranks(config)
+
+
+def _engine_config(data_parallel_size):
+    return EngineArgs(
+        model="Qwen/Qwen3.5-0.8B",
+        model_impl="optimum",
+        data_parallel_size=data_parallel_size,
+        block_size=4096,
+        max_model_len=8192,
+        max_num_seqs=1,
+    ).create_engine_config()
+
+
+def test_the_platform_hook_runs_the_placement():
+    # A cache miss on a hub model, which the hook refuses only if it runs.
+    with (
+        patch(
+            "vllm_rbln.utils.optimum.converter.dispatch._resolve_rbln_config",
+            return_value=None,
+        ),
+        pytest.raises(ValueError, match="would compile this model"),
+    ):
+        _engine_config(data_parallel_size=2)
+
+
+def test_a_cache_hit_is_served_with_data_parallelism(tmp_path, monkeypatch, eight_npus):
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    # What serving the model once with a single rank leaves in the cache.
+    cached = Path(_engine_config(1).additional_config.cached_model_path)
+    cached.mkdir(parents=True)
+    (cached / "rbln_config.json").write_text(
+        json.dumps(
+            {
+                "batch_size": 1,
+                "max_seq_len": 8192,
+                "kvcache_block_size": 4096,
+                "kvcache_num_blocks": 3,
+                "prefill_chunk_size": 128,
+                "_compile_cfgs": [{"num_devices": 1}],
+            }
+        )
+    )
+    config = _engine_config(2)
+    assert config.model_config.model == str(cached)
+    assert config.additional_config.data_parallel_size_local == 2
 
 
 def test_more_ranks_than_npus_is_refused(tmp_path, monkeypatch):

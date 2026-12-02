@@ -118,12 +118,16 @@ def place_data_parallel_ranks(vllm_config: "VllmConfig") -> None:
     from vllm_rbln.utils.optimum.paths import is_compiled_dir
     from vllm_rbln.v1.worker.utils import get_rbln_owned_card_indices
 
-    if is_compiled_dir(vllm_config.model_config.model):
-        compiled_devices = _most_devices(load_compiled_rbln_config(vllm_config))
-    else:
-        compiled_devices = rbln_config.num_devices_per_local_rank
+    if not is_compiled_dir(vllm_config.model_config.model):
+        raise ValueError(
+            "Each data parallel rank would compile this model, and ranks that share "
+            "a cache root would save it to the same path. Serve it once with a "
+            "single rank, or compile it with optimum-rbln, and serve the compiled "
+            "model with data parallelism."
+        )
     num_devices = max(
-        compiled_devices, _highest_device_id(rbln_config.optimum_overrides) + 1
+        _most_devices(load_compiled_rbln_config(vllm_config)),
+        _highest_device_id(rbln_config.optimum_overrides) + 1,
     )
     if num_devices > 1 and parallel_config.assigned_physical_gpu_ids is not None:
         raise ValueError(

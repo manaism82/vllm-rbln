@@ -126,10 +126,13 @@ class RBLNOptimumWorker(WorkerBase):
     def init_device(self) -> None:
         allocated_cpus = len(os.sched_getaffinity(0))
         reported_cpus = os.cpu_count() or allocated_cpus
+        # Data parallel ranks on this host share its CPUs.
+        local_ranks = self.vllm_config.additional_config.data_parallel_size_local
+        cpus_per_rank = allocated_cpus // local_ranks
 
         if allocated_cpus < reported_cpus:
             # Use physical cores only (exclude HT siblings).
-            num_threads = max(2, allocated_cpus // 2)
+            num_threads = max(2, cpus_per_rank // 2)
             logger.info(
                 "Container cpuset detected (%d/%d CPUs). "
                 "Skipping set_cpu_affinity, setting threads to %d "
@@ -155,7 +158,7 @@ class RBLNOptimumWorker(WorkerBase):
             # Skip set_cpu_affinity to avoid restricting the process to a
             # single NUMA node, which causes severe latency regression on
             # high-core-count servers (e.g. 128 core → 32x slower).
-            num_threads = max(2, allocated_cpus // 2)
+            num_threads = max(2, cpus_per_rank // 2)
             logger.info(
                 "Bare metal detected (%d CPUs). "
                 "Skipping set_cpu_affinity, setting threads to %d "

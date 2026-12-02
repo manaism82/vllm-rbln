@@ -26,6 +26,7 @@ from vllm.v1.worker.worker_base import WorkerBase
 import vllm_rbln.v1.worker.utils as worker_utils
 from vllm_rbln.config import OptimumRBLNConfig
 from vllm_rbln.platform.optimum_impl import place_data_parallel_ranks
+from vllm_rbln.v1.worker import optimum_worker
 from vllm_rbln.v1.worker.optimum_worker import RBLNOptimumWorker
 
 ENV = "RBLN_VISIBLE_DEVICES"
@@ -128,12 +129,16 @@ def test_device_ids_cannot_describe_a_multi_npu_rank(tmp_path, eight_npus):
         place_data_parallel_ranks(config)
 
 
-def _fake_super_init(self, vllm_config, local_rank, rank, **kwargs):
+def _fake_super_init(
+    self, vllm_config, local_rank, rank, distributed_init_method, **kwargs
+):
     # WorkerBase.__init__ without the device setup this file does not cover.
     self.vllm_config = vllm_config
     self.parallel_config = vllm_config.parallel_config
+    self.model_config = SimpleNamespace(seed=0)
     self.local_rank = local_rank
     self.rank = rank
+    self.distributed_init_method = distributed_init_method
 
 
 def _worker(
@@ -151,6 +156,7 @@ def _worker(
             assigned_physical_gpu_ids=assigned,
         ),
         profiler_config=SimpleNamespace(torch_profiler_dir=None),
+        device_config=SimpleNamespace(device="cpu"),
         additional_config=OptimumRBLNConfig(
             data_parallel_size_local=replicas, num_devices_per_dp_rank=num_devices
         ),
@@ -206,3 +212,29 @@ def test_a_dummy_batch_runs_nothing(monkeypatch):
     worker.model_runner = Mock()
     worker.execute_dummy_batch()
     assert worker.model_runner.mock_calls == []
+
+
+@pytest.mark.parametrize("replicas, threads", [(1, 64), (8, 8)])
+def test_local_ranks_split_the_host_threads(monkeypatch, replicas, threads):
+    for name in ("init_worker_distributed_environment", "set_omp_num_threads"):
+        monkeypatch.setattr(optimum_worker, name, Mock())
+    for name in ("set_random_seed", "ensure_ec_transfer_initialized"):
+        monkeypatch.setattr(optimum_worker, name, Mock())
+    monkeypatch.setattr(optimum_worker, "RBLNOptimumModelRunner", Mock())
+    monkeypatch.setattr(optimum_worker.os, "sched_getaffinity", lambda _: range(128))
+    monkeypatch.setattr(optimum_worker.os, "cpu_count", lambda: 128)
+    set_threads = Mock()
+    monkeypatch.setattr(optimum_worker.torch, "set_num_threads", set_threads)
+    monkeypatch.setattr(optimum_worker.numba, "set_num_threads", Mock())
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("NUMEXPR_MAX_THREADS", raising=False)
+    monkeypatch.delenv("RBLN_NUM_THREADS", raising=False)
+
+    worker = _worker(
+        monkeypatch, replicas=replicas, dp_rank_local=0 if replicas > 1 else None
+    )
+    worker.init_device()
+
+    assert os.environ["RBLN_NUM_THREADS"] == str(threads)
+    set_threads.assert_any_call(threads)

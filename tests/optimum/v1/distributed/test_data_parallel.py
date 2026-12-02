@@ -18,6 +18,7 @@ rank's share of the NPUs, and the worker narrows its process to that share."""
 import json
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from vllm.v1.worker.worker_base import WorkerBase
@@ -198,3 +199,10 @@ def test_a_multi_npu_rank_takes_a_contiguous_slice(monkeypatch):
     _worker(monkeypatch, replicas=2, num_devices=3, dp_rank_local=1, assigned=[1])
     assert os.environ[ENV] == "3,4,5"
     assert "RBLN_NPUS_PER_DEVICE" not in os.environ
+
+
+def test_a_dummy_batch_runs_nothing(monkeypatch):
+    worker = _worker(monkeypatch, replicas=2, dp_rank_local=1)
+    worker.model_runner = Mock()
+    worker.execute_dummy_batch()
+    assert worker.model_runner.mock_calls == []

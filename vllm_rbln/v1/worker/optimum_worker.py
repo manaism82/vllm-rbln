@@ -272,6 +272,11 @@ class RBLNOptimumWorker(WorkerBase):
                 return output
         return None
 
+    def execute_dummy_batch(self) -> None:
+        """Nothing to run. vLLM asks an idle data parallel rank of a MoE model for
+        a dummy batch so its collectives meet the busy ranks'; an optimum graph
+        holds no collective across ranks."""
+
     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
         if self.profiler is None:
             raise RuntimeError("Profiler is not enabled.")

@@ -129,6 +129,19 @@ def test_device_ids_cannot_describe_a_multi_npu_rank(tmp_path, eight_npus):
         place_data_parallel_ranks(config)
 
 
+def test_the_engine_core_keeps_the_placement(tmp_path, monkeypatch, eight_npus):
+    config = _front_config(_compiled(tmp_path, lm_devices=2))
+    place_data_parallel_ranks(config)
+    # The hook runs again in the EngineCore of a MoE rank, which keeps the data
+    # parallel size, once vLLM has put its own pick in the mapping. A uni
+    # executor's worker has narrowed the visible NPUs by then as well.
+    config.parallel_config.assigned_physical_gpu_ids = [1]
+    monkeypatch.setattr(worker_utils, "get_rbln_owned_card_indices", lambda: [2, 3])
+    place_data_parallel_ranks(config)
+    assert config.additional_config.data_parallel_size_local == 2
+    assert config.additional_config.num_devices_per_dp_rank == 2
+
+
 def _fake_super_init(
     self, vllm_config, local_rank, rank, distributed_init_method, **kwargs
 ):

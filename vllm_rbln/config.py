@@ -228,6 +228,12 @@ class OptimumRBLNConfig(RBLNConfigBase):
     """NPUs one data parallel rank holds: the most any compiled submodule uses, or
     one past the highest NPU id `optimum_overrides` places a submodule on."""
 
+    data_parallel_ranks_placed: bool = field(default=False, metadata=_DERIVED)
+    """Set once the two fields above are sized, so the second run of the platform
+    hook in EngineCore does not size them again. By then vLLM has put its own
+    pick of one NPU per rank in assigned_physical_gpu_ids, which would read as
+    --device-ids."""
+
     def compute_hash(self) -> str:
         """Hash of the fields that change the compiled artifact.
 

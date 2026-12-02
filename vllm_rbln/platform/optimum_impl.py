@@ -107,14 +107,17 @@ def place_data_parallel_ranks(vllm_config: "VllmConfig") -> None:
     offsets inside them. Sized here because vLLM resets an independent rank's
     parallel config to a single rank before its worker starts.
     """
-    from vllm_rbln.utils.optimum.converter.params import load_compiled_rbln_config
-    from vllm_rbln.utils.optimum.paths import is_compiled_dir
-    from vllm_rbln.v1.worker.utils import get_rbln_owned_card_indices
-
     parallel_config = vllm_config.parallel_config
     if parallel_config.data_parallel_size == 1:
         return
     rbln_config = vllm_config.additional_config
+    if rbln_config.data_parallel_ranks_placed:
+        return
+
+    from vllm_rbln.utils.optimum.converter.params import load_compiled_rbln_config
+    from vllm_rbln.utils.optimum.paths import is_compiled_dir
+    from vllm_rbln.v1.worker.utils import get_rbln_owned_card_indices
+
     if is_compiled_dir(vllm_config.model_config.model):
         compiled_devices = _most_devices(load_compiled_rbln_config(vllm_config))
     else:
@@ -136,6 +139,7 @@ def place_data_parallel_ranks(vllm_config: "VllmConfig") -> None:
         )
     rbln_config.data_parallel_size_local = local_ranks
     rbln_config.num_devices_per_dp_rank = num_devices
+    rbln_config.data_parallel_ranks_placed = True
 
 
 def _most_devices(compiled_rbln_config: dict) -> int:

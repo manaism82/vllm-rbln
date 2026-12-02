@@ -18,7 +18,7 @@ rank's share of the NPUs, and the worker narrows its process to that share."""
 import json
 import os
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from vllm.v1.worker.worker_base import WorkerBase
@@ -33,10 +33,13 @@ ENV = "RBLN_VISIBLE_DEVICES"
 
 
 @pytest.fixture(autouse=True)
-def unset_visible_devices(monkeypatch):
-    # Restored at teardown whatever the worker writes in between.
-    monkeypatch.delenv(ENV, raising=False)
-    monkeypatch.delenv("RBLN_NPUS_PER_DEVICE", raising=False)
+def isolated_environ(monkeypatch):
+    # The worker writes the device and thread variables into os.environ, and
+    # monkeypatch restores only the ones that were set before the test.
+    with patch.dict(os.environ):
+        monkeypatch.delenv(ENV, raising=False)
+        monkeypatch.delenv("RBLN_NPUS_PER_DEVICE", raising=False)
+        yield
 
 
 @pytest.fixture
@@ -82,8 +85,14 @@ def _compiled(tmp_path, lm_devices=1, visual_devices=1):
     return tmp_path
 
 
-def test_a_single_rank_is_left_alone(tmp_path, eight_npus):
-    config = _front_config(_compiled(tmp_path), data_parallel_size=1)
+def test_a_single_rank_is_left_alone(tmp_path, monkeypatch):
+    # Neither --device-ids nor the NPUs this process sees are checked.
+    monkeypatch.setattr(worker_utils, "get_rbln_owned_card_indices", lambda: [0])
+    config = _front_config(
+        _compiled(tmp_path, lm_devices=2),
+        data_parallel_size=1,
+        assigned_physical_gpu_ids=[0, 2],
+    )
     place_data_parallel_ranks(config)
     assert config.additional_config.data_parallel_size_local == 1
     assert config.additional_config.num_devices_per_dp_rank == 1
@@ -102,14 +111,18 @@ def test_the_largest_submodule_sizes_the_rank(tmp_path, eight_npus):
     assert config.additional_config.num_devices_per_dp_rank == 2
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # Language model on two NPUs, the vision encoder on a third of its own.
+        pytest.param({"device": [0, 1], "visual": {"device": [2]}}, id="list"),
+        pytest.param({"device": 2}, id="int"),
+    ],
+)
 def test_an_npu_the_overrides_place_a_submodule_on_widens_the_rank(
-    tmp_path, eight_npus
+    tmp_path, eight_npus, overrides
 ):
-    # Language model on two NPUs, the vision encoder on a third of its own.
-    config = _front_config(
-        _compiled(tmp_path, lm_devices=2),
-        overrides={"device": [0, 1], "visual": {"device": [2]}},
-    )
+    config = _front_config(_compiled(tmp_path, lm_devices=2), overrides=overrides)
     place_data_parallel_ranks(config)
     assert config.additional_config.num_devices_per_dp_rank == 3
 
@@ -193,7 +206,7 @@ def test_an_unset_variable_stays_unset_for_a_single_local_rank(monkeypatch):
 @pytest.mark.parametrize(
     "assigned",
     [
-        pytest.param(None, id="independent-rank-without-a-mapping"),
+        pytest.param(None, id="without-a-vllm-mapping"),
         pytest.param([1], id="vllm-mapping"),
     ],
 )
@@ -227,14 +240,24 @@ def test_a_dummy_batch_runs_nothing(monkeypatch):
     assert worker.model_runner.mock_calls == []
 
 
-@pytest.mark.parametrize("replicas, threads", [(1, 64), (8, 8)])
-def test_local_ranks_split_the_host_threads(monkeypatch, replicas, threads):
+@pytest.mark.parametrize(
+    "allowed, replicas, threads",
+    [
+        pytest.param(128, 1, 64, id="bare-metal-one-rank"),
+        pytest.param(128, 8, 8, id="bare-metal"),
+        pytest.param(16, 2, 4, id="cpuset"),
+        pytest.param(4, 8, 2, id="cpuset-fewer-cpus-than-ranks"),
+    ],
+)
+def test_local_ranks_split_the_host_threads(monkeypatch, allowed, replicas, threads):
     for name in ("init_worker_distributed_environment", "set_omp_num_threads"):
         monkeypatch.setattr(optimum_worker, name, Mock())
     for name in ("set_random_seed", "ensure_ec_transfer_initialized"):
         monkeypatch.setattr(optimum_worker, name, Mock())
     monkeypatch.setattr(optimum_worker, "RBLNOptimumModelRunner", Mock())
-    monkeypatch.setattr(optimum_worker.os, "sched_getaffinity", lambda _: range(128))
+    monkeypatch.setattr(
+        optimum_worker.os, "sched_getaffinity", lambda _: range(allowed)
+    )
     monkeypatch.setattr(optimum_worker.os, "cpu_count", lambda: 128)
     set_threads = Mock()
     monkeypatch.setattr(optimum_worker.torch, "set_num_threads", set_threads)

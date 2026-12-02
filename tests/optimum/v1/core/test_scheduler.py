@@ -13,8 +13,12 @@
 # limitations under the License.
 
 
+from unittest.mock import Mock
+
 import pytest
 from vllm.v1.request import RequestStatus
+
+from vllm_rbln.v1.core import optimum_scheduler
 
 from .utils import create_model_runner_output, create_requests, create_scheduler
 
@@ -253,3 +257,12 @@ def test_cache_slot_id_freed_on_preemption():
     scheduler.finish_requests(requests[0].request_id, RequestStatus.FINISHED_STOPPED)
     output = scheduler.schedule()
     assert output.cache_slot_id_dict == {"1": 0}
+
+
+def test_kv_events_are_published_per_data_parallel_index(monkeypatch):
+    """An independent data parallel rank keeps data_parallel_rank 0, so only the
+    index keeps the ranks' publishers off one another's endpoint."""
+    create = Mock()
+    monkeypatch.setattr(optimum_scheduler.EventPublisherFactory, "create", create)
+    create_scheduler(data_parallel_index=3)
+    assert create.call_args.args[1] == 3

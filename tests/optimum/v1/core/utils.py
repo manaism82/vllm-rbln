@@ -58,6 +58,7 @@ def create_scheduler(
     outer_block_size: int = 16,
     enable_prefix_caching: bool = False,
     linear_state_snapshot_slots: int = 0,
+    data_parallel_index: int = 0,
 ) -> RBLNOptimumScheduler:
     """Create RBLNOptimumscheduler under test.
 
@@ -127,6 +128,8 @@ def create_scheduler(
     vllm_config.additional_config.linear_state_snapshot_slots = (
         linear_state_snapshot_slots
     )
+    # Set by the engine core for its data parallel rank.
+    vllm_config.parallel_config.data_parallel_index = data_parallel_index
     scheduler_cls = RBLNOptimumScheduler
     return scheduler_cls(
         vllm_config=vllm_config,

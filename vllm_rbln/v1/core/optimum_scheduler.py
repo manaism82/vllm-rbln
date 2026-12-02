@@ -169,7 +169,7 @@ class RBLNOptimumScheduler(Scheduler):
         self.defer_block_free = False
         self.kv_event_publisher = EventPublisherFactory.create(
             self.kv_events_config,
-            self.parallel_config.data_parallel_rank,
+            self.parallel_config.data_parallel_index,
         )
         self.ec_connector = None
         if self.vllm_config.ec_transfer_config is not None:
@@ -468,8 +468,8 @@ class RBLNOptimumScheduler(Scheduler):
                         # Hybrid artifacts never read another request's outer
                         # block, so the inner-block hits above are not reused;
                         # only the restored snapshot is.
-                        linear_state_restore, linear_state_capture = (
-                            snapshot_pool.plan(request)
+                        linear_state_restore, linear_state_capture = snapshot_pool.plan(
+                            request
                         )
                         if linear_state_restore is not None:
                             cached_length = [linear_state_restore.boundary]

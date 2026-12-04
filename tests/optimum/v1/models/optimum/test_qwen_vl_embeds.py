@@ -26,6 +26,9 @@ from vllm_rbln.model_executor.models.optimum.qwen2_vl import (
 )
 from vllm_rbln.model_executor.models.optimum.qwen2_vl import split_by_grid_thw
 from vllm_rbln.model_executor.models.optimum.qwen3_vl import (
+    RBLNOptimumQwen3_5ForConditionalGeneration as Qwen3_5,
+)
+from vllm_rbln.model_executor.models.optimum.qwen3_vl import (
     RBLNOptimumQwen3VLForConditionalGeneration as Qwen3VL,
 )
 
@@ -147,6 +150,39 @@ class TestQwen3Deepstack:
             None,
             None,
         )
+
+
+class TestQwen3_5EmbedInputIds:
+    VIDEO_TOKEN = 8
+    # An image, a video whose tokens a timestamp token (9) splits, and an image
+    # that the prefill window cut to its last token.
+    TOKENS = [1, IMAGE_TOKEN, IMAGE_TOKEN, 2, VIDEO_TOKEN, VIDEO_TOKEN, 9]
+    TOKENS += [VIDEO_TOKEN, 3, IMAGE_TOKEN]
+    MASK = [False, True, True, False, True, True, False, True, False, True]
+
+    def _items(self):
+        # Column views of a wider tensor, as Qwen3-VL's deepstack items are.
+        source = torch.cat([_rows(6, 10.0), _rows(6, 50.0)], dim=-1)[:, :HIDDEN]
+        return [source[:2], source[2:5], source[5:]]
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_copies_each_item_where_the_mixin_scatters_it(self, monkeypatch, dtype):
+        model = _qwen(Qwen3_5, visual=None)
+        model.model.embed_tokens = lambda ids: torch.full(
+            (*ids.shape, HIDDEN), -1.0, dtype=dtype
+        )
+        args = (torch.tensor([self.TOKENS]), self._items())
+        is_multimodal = torch.tensor([self.MASK])
+        expected = RBLNOptimumMultimodalMixin.embed_input_ids(
+            model, *args, is_multimodal=is_multimodal
+        )
+
+        def masked_scatter(*_):
+            pytest.fail("Qwen3.5 copies the items without a prompt-wide scatter")
+
+        monkeypatch.setattr(torch.Tensor, "masked_scatter", masked_scatter)
+        embeds = model.embed_input_ids(*args, is_multimodal=is_multimodal)
+        assert embeds.dtype == dtype and torch.equal(embeds, expected)
 
 
 class _RecordingMixin(RBLNOptimumMultimodalMixin):

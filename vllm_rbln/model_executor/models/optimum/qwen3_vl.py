@@ -211,6 +211,35 @@ class RBLNOptimumQwen3_5ForConditionalGeneration(
         if rbln_config.linear_state_snapshot_slots > 0:
             self._kv_mirrors, self._kv_layout = self._alloc_kv_mirrors()
 
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings: Any = None,
+        *,
+        is_multimodal: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The mixin's result, without concatenating the items and scattering
+        them over the whole prompt: each item is copied into its rows. Items
+        fill the mask's positions in order, as masked_scatter does, so a video
+        split by timestamp tokens or an item the window cut lands the same."""
+        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
+            return super().embed_input_ids(
+                input_ids, multimodal_embeddings, is_multimodal=is_multimodal
+            )
+        if is_multimodal is None:
+            is_multimodal = input_ids == self._image_token_id()
+        inputs_embeds = self._embed_text_tokens(input_ids, is_multimodal)
+        positions = is_multimodal.nonzero(as_tuple=True)
+        self._assert_mm_tokens_match(
+            len(positions[0]), sum(len(e) for e in multimodal_embeddings)
+        )
+        start = 0
+        for embeds in multimodal_embeddings:
+            rows = tuple(p[start : start + len(embeds)] for p in positions)
+            inputs_embeds[rows] = embeds.to(inputs_embeds.dtype)
+            start += len(embeds)
+        return inputs_embeds
+
     def _alloc_kv_mirrors(
         self,
     ) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor]], _KVHostLayout]:

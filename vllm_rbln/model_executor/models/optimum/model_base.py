@@ -410,6 +410,11 @@ class RBLNOptimumMultimodalMixin(SupportsMultiModal):
     Shared multimodal interface for optimum models.
     """
 
+    # The runner calls embed_multimodal once per item instead of once per batch
+    # of same-modality items. For an encoder that runs item by item anyway, this
+    # skips concatenating the batch's pixels first.
+    encode_mm_items_one_at_a_time: bool = False
+
     def get_prefill_decoder(self) -> runtime_utils.RBLNRuntimeModel:
         return self.model.language_model.prefill_decoder
 

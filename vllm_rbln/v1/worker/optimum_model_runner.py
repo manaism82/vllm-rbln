@@ -959,14 +959,20 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         if not mm_kwargs:
             return
 
+        batches = (
+            [[item] for item in mm_kwargs]
+            if self.model.encode_mm_items_one_at_a_time
+            else [mm_kwargs]
+        )
         encoder_outputs: list[torch.Tensor] = []
-        for _, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            mm_kwargs, device=self.device, pin_memory=PIN_MEMORY
-        ):
-            # TODO: record this run into VLLM_RBLN_METRICS as an ENCODER tracker.
-            outputs = self.model.embed_multimodal(**mm_kwargs_batch)
-            sanity_check_mm_encoder_outputs(outputs, expected_num_items=num_items)
-            encoder_outputs.extend(outputs)
+        for batch in batches:
+            for _, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
+                batch, device=self.device, pin_memory=PIN_MEMORY
+            ):
+                # TODO: record this run into VLLM_RBLN_METRICS as an ENCODER tracker.
+                outputs = self.model.embed_multimodal(**mm_kwargs_batch)
+                sanity_check_mm_encoder_outputs(outputs, expected_num_items=num_items)
+                encoder_outputs.extend(outputs)
 
         for mm_hash, output in zip(mm_hashes, encoder_outputs):
             self.encoder_cache[mm_hash] = output

@@ -718,14 +718,18 @@ class TestExecuteMmEncoder:
             ),
         )
 
-    def _model(self):
+    def _model(self, one_at_a_time=False):
         calls = []
 
         def embed_multimodal(**kwargs):
             calls.append(kwargs["data"])
             return [_rows(1, len(calls))]
 
-        return SimpleNamespace(embed_multimodal=embed_multimodal), calls
+        model = SimpleNamespace(
+            embed_multimodal=embed_multimodal,
+            encode_mm_items_one_at_a_time=one_at_a_time,
+        )
+        return model, calls
 
     def test_encodes_the_missing_items_and_caches_each_by_hash(self):
         runner = _mm_runner([IMG_A, IMG_B], {"imgA": _rows(4, 100)})
@@ -744,6 +748,35 @@ class TestExecuteMmEncoder:
         runner._execute_mm_encoder(runner.mm_features, 6, 12)
 
         assert calls == ["pixels:imgB"]
+
+    @pytest.mark.parametrize(
+        "one_at_a_time, batches",
+        [
+            (False, [["pixels:imgA", "pixels:imgB"]]),
+            (True, [["pixels:imgA"], ["pixels:imgB"]]),
+        ],
+    )
+    def test_items_are_batched_unless_the_model_encodes_them_one_at_a_time(
+        self, monkeypatch, one_at_a_time, batches
+    ):
+        # vLLM's batching, recorded: one group of whatever it is handed.
+        seen = []
+
+        def group_and_batch(mm_kwargs, **_):
+            seen.append([data for _, data in mm_kwargs])
+            yield "image", len(mm_kwargs), {"data": seen[-1]}
+
+        monkeypatch.setattr(runner_module, "group_and_batch_mm_kwargs", group_and_batch)
+        runner = _mm_runner([IMG_A, IMG_B], {})
+        runner.model = SimpleNamespace(
+            embed_multimodal=lambda data: [_rows(1, len(item)) for item in data],
+            encode_mm_items_one_at_a_time=one_at_a_time,
+        )
+
+        runner._execute_mm_encoder(runner.mm_features, 0, 12)
+
+        assert seen == batches
+        assert set(runner.encoder_cache) == {"imgA", "imgB"}
 
     def test_nothing_to_encode_does_not_touch_the_model(self):
         runner = _mm_runner([IMG_A], {"imgA": _rows(4, 100)})

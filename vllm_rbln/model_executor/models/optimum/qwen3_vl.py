@@ -197,6 +197,10 @@ class RBLNOptimumQwen3_5ForConditionalGeneration(
     s is row batch_size + s, which only a prefill naming it reads or writes.
     """
 
+    # The encoder runs one bucketed call per image or frame, and its patch
+    # embedding gives an image the same bits alone as among others.
+    encode_mm_items_one_at_a_time = True
+
     def __init__(self, vllm_config: VllmConfig) -> None:
         super().__init__(vllm_config=vllm_config)
         # Host side of each linear-state snapshot slot (its state stays in the
